@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import feedparser
 import requests
@@ -67,34 +67,6 @@ def get_summary(entry):
     return truncate(clean_text(raw), SUMMARY_LIMIT)
 
 
-BAD_IMAGE_HINTS = ("logo", "avatar", "emoji", "spinner", "placeholder", "blank.", "pixel", "1x1")
-IMG_ATTRS = ("data-src", "data-lazy-src", "data-original", "src")  # lazy-load attributes first
-
-
-def good_image_url(url, base=""):
-    if not url or url.strip().startswith("data:"):
-        return None
-    url = urljoin(base, html.unescape(url.strip()))
-    if not url.startswith("http"):
-        return None
-    if any(hint in url.lower() for hint in BAD_IMAGE_HINTS):
-        return None
-    return url
-
-
-def images_in_html(html_text, base=""):
-    urls = []
-    for tag in re.findall(r"<img\b[^>]*>", html_text or "", re.I):
-        for attr in IMG_ATTRS:
-            match = re.search(rf'(?<![\w-]){attr}=["\']([^"\']+)["\']', tag, re.I)
-            if match:
-                url = good_image_url(match.group(1), base)
-                if url:
-                    urls.append(url)
-                    break
-    return urls
-
-
 def get_og_image(page_url):
     """Fetch the article page and read its preview image (og:image)."""
     if not page_url:
@@ -120,46 +92,9 @@ def get_og_image(page_url):
     return None
 
 
-def get_wp_featured_image(entry):
-    """WordPress sites: ask the site's REST API for the post's featured image."""
-    link = entry.get("link", "")
-    parsed = urlparse(link)
-    if not parsed.scheme or not parsed.netloc:
-        return None
-    base = f"{parsed.scheme}://{parsed.netloc}"
-    post_id = re.search(r"[?&]p=(\d+)", entry.get("id", "") or "")
-    if post_id:
-        api, params = f"{base}/wp-json/wp/v2/posts/{post_id.group(1)}", {}
-    else:
-        parts = [p for p in parsed.path.split("/") if p]
-        if not parts:
-            return None
-        api, params = f"{base}/wp-json/wp/v2/posts", {"slug": parts[-1]}
-    params["_embed"] = "wp:featuredmedia"
-    try:
-        r = requests.get(api, params=params, headers={"User-Agent": USER_AGENT}, timeout=20)
-        if not r.ok:
-            logging.info("WordPress API returned HTTP %s", r.status_code)
-            return None
-        data = r.json()
-    except (requests.RequestException, ValueError) as exc:
-        logging.info("WordPress API not usable: %s", exc)
-        return None
-    if isinstance(data, list):
-        data = data[0] if data else {}
-    media = ((data.get("_embedded") or {}).get("wp:featuredmedia") or [{}])[0]
-    sizes = (media.get("media_details") or {}).get("sizes") or {}
-    for key in ("large", "medium_large", "full"):
-        url = (sizes.get(key) or {}).get("source_url")
-        if url:
-            return url
-    return media.get("source_url")
-
-
 def get_image(entry):
-    """Return (image_url, where_it_came_from), or (None, None)."""
-    base = entry.get("link", "")
-    urls = []
+    candidates = []
+
     for m in entry.get("media_content", []):
         url = m.get("url", "")
         if (
@@ -167,33 +102,30 @@ def get_image(entry):
             or m.get("type", "").startswith("image")
             or url.lower().split("?")[0].endswith(IMAGE_EXTS)
         ):
-            urls.append(url)
+            candidates.append(url)
+
     for m in entry.get("media_thumbnail", []):
-        urls.append(m.get("url", ""))
+        candidates.append(m.get("url", ""))
+
     for link in entry.get("links", []):
         if link.get("rel") == "enclosure" and link.get("type", "").startswith("image"):
-            urls.append(link.get("href", ""))
-    for url in urls:
-        url = good_image_url(url, base)
-        if url:
-            return url, "feed media tag"
+            candidates.append(link.get("href", ""))
 
-    parts = [entry.get("summary", "")]
+    # Fall back to the first <img> inside the post content
+    html_parts = [entry.get("summary", "")]
     if entry.get("content"):
-        parts.append(entry["content"][0].get("value", ""))
-    for part in parts:
-        found = images_in_html(part, base)
-        if found:
-            return found[0], "picture inside the feed item"
+        html_parts.append(entry["content"][0].get("value", ""))
+    for part in html_parts:
+        match = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', part or "", re.I)
+        if match:
+            candidates.append(match.group(1))
 
-    og = get_og_image(base)
-    if og:
-        return urljoin(base, og), "article preview image (og:image)"
-
-    wp = get_wp_featured_image(entry)
-    if wp:
-        return urljoin(base, wp), "WordPress featured image"
-    return None, None
+    for url in candidates:
+        if url:
+            return urljoin(entry.get("link", ""), url)
+            # Nothing in the feed: use the article's own preview image
+    og = get_og_image(entry.get("link"))
+    return urljoin(entry.get("link", ""), og) if og else None
 
 
 def telegram(method, payload):
@@ -210,7 +142,7 @@ def telegram(method, payload):
     return False
 
 
-def send_to(chat_id, entry, image):
+def send_to(chat_id, entry):
     title = html.escape(truncate(clean_text(entry.get("title", "New post")), 200))
     summary = html.escape(get_summary(entry))
     text = f"<b>{title}</b>"
@@ -220,6 +152,8 @@ def send_to(chat_id, entry, image):
     if SHOW_LINK and link:
         text += f'\n\n<a href="{html.escape(link, quote=True)}">Read the full story</a>'
 
+    image = get_image(entry)
+    logging.info("Image: %s", image or "none")
     if image:
         ok = telegram(
             "sendPhoto",
@@ -240,19 +174,16 @@ def send_to(chat_id, entry, image):
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "HTML",
-            # no picture found: let Telegram show its own preview card of the link
-            "disable_web_page_preview": not (SHOW_LINK and link),
+            "disable_web_page_preview": True,
         },
     )
 
 
 def send(entry):
     # Post to every channel; count as sent if at least one succeeded
-    image, source = get_image(entry)
-    logging.info("Image: %s", f"{image} (from {source})" if image else "none found")
     results = []
     for chat_id in CHAT_IDS:
-        ok = send_to(chat_id, entry, image)
+        ok = send_to(chat_id, entry)
         if not ok:
             logging.warning("Failed to post to %s", chat_id)
         results.append(ok)
@@ -260,17 +191,11 @@ def send(entry):
     return any(results)
 
 
-def parse_feed(content):
-    # sanitize_html=False keeps lazy-load attributes such as data-src, which
-    # feedparser would otherwise strip. We only read text and picture links.
-    return feedparser.parse(content, sanitize_html=False)
-
-
 def check_feed(url, seen):
     resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
     logging.info("Feed %s: HTTP %s, %d bytes", url, resp.status_code, len(resp.content))
     resp.raise_for_status()
-    feed = parse_feed(resp.content)
+    feed = feedparser.parse(resp.content)
     entries = [e for e in feed.entries if entry_id(e)]
     logging.info("Feed returned %d entries (%s)", len(entries), feed.get("version") or "unknown type")
     if not entries:
@@ -323,5 +248,6 @@ def main():
         time.sleep(CHECK_INTERVAL)
 
 
-if __name__ == "__main__":
+if name == "main":
     main()
+            
